@@ -27,7 +27,10 @@ public partial class ListViewWindow : Window
     private readonly Dictionary<string, string> _shortcuts;
     private readonly string _startFolder;
     private string? _startFile;
-    private readonly ListThumbnailLoader _loader = new();
+    // One ThumbItem per file in the current folder, so thumbnails and metadata survive re-sorting.
+    private readonly Dictionary<string, ThumbItem> _thumbItemsByPath = new(StringComparer.OrdinalIgnoreCase);
+    private int _thumbFlushQueued;
+    private bool _closed;
 
     private CancellationTokenSource? _folderCts;
     private CancellationTokenSource? _previewCts;
@@ -105,11 +108,13 @@ public partial class ListViewWindow : Window
         _previewAnimTimer = new DispatcherTimer();
         _previewAnimTimer.Tick += (_, _) => AdvancePreviewAnimation();
 
-        folderTree.Initialize(startFolder);
+        _ = folderTree.InitializeAsync(startFolder);
+        StartupTrace.Mark("list window constructed");
         folderTree.FolderSelected += (_, folder) => _ = LoadFolder(folder);
         UpdateNavigationButtons();
 
-        thumbList.ThumbnailProvider = _loader.GetAsync;
+        thumbList.ThumbnailProvider = (path, _, ct) => ThumbnailBuilder.Shared.GetThumbnailAsync(path, ct);
+        ThumbnailBuilder.Shared.Changed += OnThumbnailBuilderChanged;
         thumbList.ItemFontSize = _settings.ListViewItemFontSize;
         thumbList.SelectionChanged += (_, _) =>
         {
@@ -129,20 +134,11 @@ public partial class ListViewWindow : Window
         };
         thumbList.ItemActivated += (_, path) =>
         {
-            try
+            // Folder/file is decided from the listing (no share call on the UI thread).
+            if (thumbList.IsFolderPath(path))
             {
-                if (Directory.Exists(path))
-                {
-                    var attr = File.GetAttributes(path);
-                    if ((attr & FileAttributes.Directory) == FileAttributes.Directory)
-                    {
-                        _ = LoadFolder(path);
-                        return;
-                    }
-                }
-            }
-            catch
-            {
+                _ = LoadFolder(path);
+                return;
             }
             OpenInViewerPath = path;
             Close();
@@ -189,6 +185,9 @@ public partial class ListViewWindow : Window
             }
             _previewCts?.Cancel();
             _previewCts?.Dispose();
+            // The thumbnail builder is process-wide and keeps running; this window only stops listening.
+            _closed = true;
+            ThumbnailBuilder.Shared.Changed -= OnThumbnailBuilderChanged;
             _folderCts?.Cancel();
             _folderCts?.Dispose();
 
@@ -348,7 +347,9 @@ public partial class ListViewWindow : Window
     {
         try
         {
+            StartupTrace.Mark("load folder start");
             await LoadFolder(_startFolder);
+            StartupTrace.Mark("load folder done");
             if (_startFile is not null)
             {
                 var file = _startFile;
@@ -435,10 +436,10 @@ public partial class ListViewWindow : Window
                 }
                 folderItems.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
 
-                var paths = ImageFileEnumerator.Enumerate(folder);
-                var ents = paths.Select(ListSorter.FromFile).ToList();
+                // Size and date come from the directory listing, so no per-file calls are needed here.
+                var ents = ImageFileEnumerator.EnumerateEntries(folder);
                 var sorted = ListSorter.Sort(ents, prefs.SortKey, prefs.SortDescending);
-                var fileItems = sorted.Select(e => new ThumbItem(e.Path, e.Name)).ToList();
+                var fileItems = sorted.Select(e => new ThumbItem(e.Path, e.Name) { FileSize = FileSizeFormatter.Format(e.Size) }).ToList();
                 var thumbItems = new List<ThumbItem>(folderItems.Count + fileItems.Count);
                 thumbItems.AddRange(folderItems);
                 thumbItems.AddRange(fileItems);
@@ -449,6 +450,7 @@ public partial class ListViewWindow : Window
             {
                 return;
             }
+            StartupTrace.Mark("enumerate done");
             entries = result.Entries;
             items = result.Items;
         }
@@ -456,8 +458,9 @@ public partial class ListViewWindow : Window
         {
             return;
         }
-        catch
+        catch (Exception ex)
         {
+            MessageBox.Show(this, ex.ToString(), "리스트뷰 오류", MessageBoxButton.OK, MessageBoxImage.Error);
             return;
         }
 
@@ -480,9 +483,19 @@ public partial class ListViewWindow : Window
 
         thumbList.TileSize = prefs.ThumbSize;
         sizeValueText.Text = prefs.ThumbSize.ToString();
-        thumbList.SetItems(items);
+        _thumbItemsByPath.Clear();
+        foreach (var fileItem in items.Where(i => !i.IsFolder))
+        {
+            _thumbItemsByPath[fileItem.Path] = fileItem;
+        }
 
-        _ = LoadThumbnailResolutionsAsync(items, token);
+        var stamps = entries.Select(e => new ThumbnailFile(e.Path, e.Size, e.Modified.Ticks)).ToList();
+        ThumbnailBuilder.Shared.SetFolder(folder, stamps);
+        StartupTrace.Mark("set folder returned");
+        thumbList.SetItems(items);
+        StartupTrace.Mark("items set");
+        FlushThumbnailChanges();
+        StartupTrace.Mark("flush done");
 
         _currentFolder = folder;
         _itemCount = items.Count;
@@ -504,89 +517,67 @@ public partial class ListViewWindow : Window
         }
     }
 
-    private async Task LoadThumbnailResolutionsAsync(IReadOnlyList<ThumbItem> items, CancellationToken token)
+    private void OnThumbnailBuilderChanged()
     {
-        if (items.Count == 0)
+        // Builder events arrive on worker threads and can be frequent; coalesce them into one UI update.
+        if (Interlocked.Exchange(ref _thumbFlushQueued, 1) == 0)
         {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                Interlocked.Exchange(ref _thumbFlushQueued, 0);
+                if (!_closed)
+                {
+                    FlushThumbnailChanges();
+                }
+            }), DispatcherPriority.Background);
+        }
+    }
+
+    // Copies builder results (resolution, thumbnail availability) onto the list and updates the progress overlay.
+    private void FlushThumbnailChanges()
+    {
+        var builder = ThumbnailBuilder.Shared;
+        var missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var known = 0;
+        foreach (var item in _thumbItemsByPath.Values)
+        {
+            if (!builder.TryGetState(item.Path, out var state))
+            {
+                continue;
+            }
+
+            known++;
+            if (item.Resolution is null && state.Width > 0)
+            {
+                item.Resolution = $"{state.Width}x{state.Height}";
+            }
+
+            if (state.HasThumbnail && item.Thumbnail is null)
+            {
+                missing.Add(item.Path);
+            }
+        }
+
+        if (missing.Count > 0)
+        {
+            thumbList.RefreshThumbnails(missing);
+        }
+
+        UpdateThumbProgress(known, _thumbItemsByPath.Count);
+    }
+
+    private void UpdateThumbProgress(int done, int total)
+    {
+        if (total == 0 || done >= total)
+        {
+            thumbProgressPanel.Visibility = Visibility.Collapsed;
             return;
         }
 
-        using var semaphore = new SemaphoreSlim(4);
-        var tasks = new List<Task>(items.Count);
-
-        foreach (var item in items)
-        {
-            if (token.IsCancellationRequested)
-            {
-                break;
-            }
-
-            tasks.Add(Task.Run(async () =>
-            {
-                await semaphore.WaitAsync(token).ConfigureAwait(false);
-                try
-                {
-                    if (token.IsCancellationRequested)
-                    {
-                        return;
-                    }
-                    if (item.IsFolder)
-                    {
-                        return;
-                    }
-
-                    string? resolution = null;
-                    long sizeBytes = -1;
-                    try { sizeBytes = new FileInfo(item.Path).Length; } catch { }
-                    try
-                    {
-                        using var stream = File.OpenRead(item.Path);
-                        var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.None);
-                        if (decoder.Frames.Count > 0)
-                        {
-                            var frame = decoder.Frames[0];
-                            resolution = $"{frame.PixelWidth}x{frame.PixelHeight}";
-                        }
-                    }
-                    catch
-                    {
-                        // 예외는 무시
-                    }
-
-                    await Dispatcher.InvokeAsync(() =>
-                    {
-                        if (token.IsCancellationRequested)
-                        {
-                            return;
-                        }
-
-                        item.Resolution = resolution ?? string.Empty;
-                        item.FileSize = sizeBytes >= 0 ? FileSizeFormatter.Format(sizeBytes) : string.Empty;
-                    });
-                }
-                catch (OperationCanceledException)
-                {
-                }
-                catch
-                {
-                }
-                finally
-                {
-                    semaphore.Release();
-                }
-            }, token));
-        }
-
-        try
-        {
-            await Task.WhenAll(tasks).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch
-        {
-        }
+        thumbProgressPanel.Visibility = Visibility.Visible;
+        thumbProgressBar.Maximum = total;
+        thumbProgressBar.Value = done;
+        thumbProgressText.Text = $"썸네일 생성 {done}/{total}";
     }
 
     private void SchedulePreview(string? path)
@@ -1106,7 +1097,7 @@ public partial class ListViewWindow : Window
             var selected = thumbList.SelectedPaths;
             printButton.IsEnabled = selected.Count == 1
                 && !string.IsNullOrEmpty(selected[0])
-                && !Directory.Exists(selected[0]);
+                && !thumbList.IsFolderPath(selected[0]);
         }
     }
 
@@ -1299,6 +1290,22 @@ public partial class ListViewWindow : Window
         SavePrefsNow();
     }
 
+    private ThumbItem GetOrCreateThumbItem(ListSorter.ImageEntry entry)
+    {
+        if (!_thumbItemsByPath.TryGetValue(entry.Path, out var item))
+        {
+            item = new ThumbItem(entry.Path, entry.Name);
+            _thumbItemsByPath[entry.Path] = item;
+        }
+
+        if (entry.Size > 0)
+        {
+            item.FileSize = FileSizeFormatter.Format(entry.Size);
+        }
+
+        return item;
+    }
+
     private void ReapplySort()
     {
         if (_currentEntries.Count == 0)
@@ -1309,9 +1316,9 @@ public partial class ListViewWindow : Window
         var sorted = ListSorter.Sort(_currentEntries, _currentPrefs.SortKey, _currentPrefs.SortDescending);
         _currentEntries.Clear();
         _currentEntries.AddRange(sorted);
-        var items = _currentFolderItems.Concat(sorted.Select(e => new ThumbItem(e.Path, e.Name))).ToList();
+        var items = _currentFolderItems.Concat(sorted.Select(GetOrCreateThumbItem)).ToList();
         thumbList.SetItems(items);
-        _ = LoadThumbnailResolutionsAsync(items, _folderCts?.Token ?? CancellationToken.None);
+        FlushThumbnailChanges();
         UpdateActionButtons();
     }
 

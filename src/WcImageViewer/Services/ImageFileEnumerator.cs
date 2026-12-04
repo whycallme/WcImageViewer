@@ -12,24 +12,29 @@ public static class ImageFileEnumerator
 
     public static bool IsImage(string path) => Extensions.Contains(Path.GetExtension(path));
 
-    public static IReadOnlyList<string> Enumerate(string folder)
+    /// <summary>
+    /// Image entries in natural name order with size and last-write time taken from the directory listing itself.
+    /// No per-file stat call is made, which matters on slow network shares.
+    /// </summary>
+    public static IReadOnlyList<ListSorter.ImageEntry> EnumerateEntries(string folder)
     {
         try
         {
-            return Directory.EnumerateFiles(folder, "*", new EnumerationOptions
+            return new DirectoryInfo(folder).EnumerateFiles("*", new EnumerationOptions
             {
                 IgnoreInaccessible = true,
                 RecurseSubdirectories = false,
                 MatchCasing = MatchCasing.CaseInsensitive,
                 AttributesToSkip = FileAttributes.System
             })
-            .Where(IsImage)
-            .OrderBy(path => Path.GetFileName(path), NaturalStringComparer.Instance)
+            .Where(f => Extensions.Contains(f.Extension))
+            .OrderBy(f => f.Name, NaturalStringComparer.Instance)
+            .Select(f => new ListSorter.ImageEntry(f.FullName, f.Name, f.Length, f.LastWriteTimeUtc, f.Extension))
             .ToArray();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            return Array.Empty<string>();
+            return Array.Empty<ListSorter.ImageEntry>();
         }
     }
 }

@@ -36,9 +36,9 @@ public class ImageFileEnumeratorTests
                 File.WriteAllBytes(Path.Combine(folder, name), Array.Empty<byte>());
             }
 
-            var files = ImageFileEnumerator.Enumerate(folder);
+            var files = ImageFileEnumerator.EnumerateEntries(folder);
 
-            Assert.Equal(new[] { "1.jpg", "2.png", "10.png" }, files.Select(Path.GetFileName));
+            Assert.Equal(new[] { "1.jpg", "2.png", "10.png" }, files.Select(e => e.Name));
         }
         finally
         {

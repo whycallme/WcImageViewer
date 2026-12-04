@@ -68,6 +68,15 @@ public static class ImageLoader
         int decodePixelWidth,
         CancellationToken cancellationToken = default)
     {
+        return LoadThumbnailWithSize(stream, decodePixelWidth, cancellationToken).Thumbnail;
+    }
+
+    /// <summary>Decodes a thumbnail and reports the original pixel size from the same frame read.</summary>
+    public static (BitmapSource Thumbnail, int Width, int Height) LoadThumbnailWithSize(
+        Stream stream,
+        int decodePixelWidth,
+        CancellationToken cancellationToken = default)
+    {
         cancellationToken.ThrowIfCancellationRequested();
 
         if (!stream.CanSeek)
@@ -75,11 +84,12 @@ public static class ImageLoader
             using var copy = new MemoryStream();
             stream.CopyTo(copy);
             copy.Position = 0;
-            return LoadThumbnail(copy, decodePixelWidth, cancellationToken);
+            return LoadThumbnailWithSize(copy, decodePixelWidth, cancellationToken);
         }
 
         var info = ReadFrameInfo(stream, null, cancellationToken);
-        return LoadPreview(stream, info, Math.Max(1, decodePixelWidth), cancellationToken);
+        var thumbnail = LoadPreview(stream, info, Math.Max(1, decodePixelWidth), cancellationToken);
+        return (thumbnail, info.Width, info.Height);
     }
 
     /// <summary>Large images are decoded as tiles so one bitmap never exceeds WIC/WPF limits.</summary>
@@ -293,6 +303,7 @@ public static class ImageLoader
         }
     }
 
+    // 1 MB buffer: on network shares a 64 KB buffer turns each file into many SMB round trips.
     internal static FileStream OpenFile(string path)
     {
         return new FileStream(
@@ -300,7 +311,7 @@ public static class ImageLoader
             FileMode.Open,
             FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete,
-            64 * 1024,
+            1024 * 1024,
             FileOptions.SequentialScan);
     }
 

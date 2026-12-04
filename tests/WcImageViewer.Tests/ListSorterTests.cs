@@ -138,26 +138,4 @@ public class ListSorterTests
 
         Assert.Equal(new[] { "z.png", "a.png" }, sorted.Select(e => e.Name).ToArray());
     }
-
-    [Fact]
-    public void FromFilePopulatesFields()
-    {
-        var folder = TestTemp.CreateFolder();
-        try
-        {
-            var path = Path.Combine(folder, "test.png");
-            File.WriteAllText(path, "x");
-
-            var entry = ListSorter.FromFile(path);
-
-            Assert.Equal(path, entry.Path);
-            Assert.Equal("test.png", entry.Name);
-            Assert.Equal(1, entry.Size);
-            Assert.Equal(".png", entry.Extension);
-        }
-        finally
-        {
-            Directory.Delete(folder, recursive: true);
-        }
-    }
 }

@@ -27,7 +27,9 @@ public partial class FolderTreeControl : UserControl
 
     public event EventHandler<string>? FolderSelected;
 
-    public void Initialize(string? startFolder)
+    // Drive probing (IsReady, label, size) can block for seconds on slow or offline network and cloud drives,
+    // so it runs on a worker thread. Only the tree nodes are created on the UI thread.
+    public async Task InitializeAsync(string? startFolder)
     {
         Tree.Items.Clear();
         SelectedFolder = null;
@@ -42,14 +44,18 @@ public partial class FolderTreeControl : UserControl
             IsExpanded = true
         };
 
-        foreach (var drive in DriveInfo.GetDrives())
+        var probed = await Task.Run(() => DriveInfo.GetDrives()
+            .Select(ProbeDrive)
+            .Where(p => p is not null)
+            .Select(p => p!.Value)
+            .ToList());
+
+        foreach (var (root, label) in probed)
         {
-            if (!drive.IsReady) continue;
-            var root = drive.RootDirectory.FullName;
             var node = new TreeViewItem
             {
                 // \uD45C\uC2DC\uB9CC "\uBCFC\uB968\uC774\uB984 (C:)" \uB85C \uBC14\uAFB8\uACE0, \uC2E4\uC81C \uACBD\uB85C \uAC12(Tag)\uC740 root \uADF8\uB300\uB85C \uB454\uB2E4.
-                Header = CreateHeader("\uEDA2", DriveDisplayFormatter.FormatDrive(drive)),
+                Header = CreateHeader("\uEDA2", label),
                 Tag = root,
             };
             node.Items.Add(CreateDummy());
@@ -61,7 +67,28 @@ public partial class FolderTreeControl : UserControl
 
         if (!string.IsNullOrWhiteSpace(startFolder))
         {
-            _ = RevealFolderAsync(startFolder);
+            await RevealFolderAsync(startFolder);
+        }
+    }
+
+    private static (string Root, string Label)? ProbeDrive(DriveInfo drive)
+    {
+        try
+        {
+            if (!drive.IsReady)
+            {
+                return null;
+            }
+
+            return (drive.RootDirectory.FullName, DriveDisplayFormatter.FormatDrive(drive));
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
         }
     }
 
@@ -193,7 +220,7 @@ public partial class FolderTreeControl : UserControl
             return;
         }
 
-        if (!Directory.Exists(full)) return;
+        if (!await Task.Run(() => Directory.Exists(full))) return;
 
         var root = Path.GetPathRoot(full);
         if (string.IsNullOrEmpty(root)) return;

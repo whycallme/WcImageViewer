@@ -82,6 +82,23 @@ public partial class ThumbnailListControl : UserControl
         List.ItemsSource = items;
     }
 
+    /// <summary>True when the listed item at path is a folder. Uses the listing, not the disk.</summary>
+    public bool IsFolderPath(string path)
+    {
+        if (List.ItemsSource is not IEnumerable<ThumbItem> items)
+        {
+            return false;
+        }
+        foreach (var item in items)
+        {
+            if (string.Equals(item.Path, path, StringComparison.OrdinalIgnoreCase))
+            {
+                return item.IsFolder;
+            }
+        }
+        return false;
+    }
+
     public IReadOnlyList<string> SelectedPaths =>
         List.SelectedItems.Cast<ThumbItem>().Select(t => t.Path).ToList().AsReadOnly();
 
@@ -313,6 +330,12 @@ public partial class ThumbnailListControl : UserControl
             return;
         }
 
+        if (item.Thumbnail is { } kept)
+        {
+            image.Source = kept;
+            return;
+        }
+
         var cts = new CancellationTokenSource();
         _imageTokens[image] = cts;
         image.Source = null;
@@ -328,6 +351,7 @@ public partial class ThumbnailListControl : UserControl
 
     private async Task LoadThumbnailAsync(Image image, ThumbItem item, CancellationToken token)
     {
+        item.ThumbnailInFlight = true;
         try
         {
             if (item.IsFolder)
@@ -349,6 +373,7 @@ public partial class ThumbnailListControl : UserControl
 
             await Dispatcher.InvokeAsync(() =>
             {
+                item.Thumbnail = bitmap;
                 if (!token.IsCancellationRequested)
                 {
                     image.Source = bitmap;
@@ -360,6 +385,40 @@ public partial class ThumbnailListControl : UserControl
         }
         catch
         {
+        }
+        finally
+        {
+            item.ThumbnailInFlight = false;
+        }
+    }
+
+    /// <summary>Reloads thumbnails for visible items whose thumbnail has become available since they were drawn.</summary>
+    public void RefreshThumbnails(IReadOnlySet<string> paths)
+    {
+        foreach (var image in EnumerateVisualDescendants<Image>(this))
+        {
+            if (image.DataContext is ThumbItem item && !item.IsFolder && item.Thumbnail is null && !item.ThumbnailInFlight && paths.Contains(item.Path))
+            {
+                OnThumbImageLoaded(image, new RoutedEventArgs());
+            }
+        }
+    }
+
+    private static IEnumerable<T> EnumerateVisualDescendants<T>(System.Windows.DependencyObject root) where T : System.Windows.DependencyObject
+    {
+        var count = System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var child = System.Windows.Media.VisualTreeHelper.GetChild(root, i);
+            if (child is T match)
+            {
+                yield return match;
+            }
+
+            foreach (var nested in EnumerateVisualDescendants<T>(child))
+            {
+                yield return nested;
+            }
         }
     }
 
@@ -426,6 +485,12 @@ public sealed class ThumbItem : INotifyPropertyChanged
     }
 
     public bool IsFolder { get; set; }
+
+    // True while a thumbnail request for this item is running; prevents duplicate requests on refresh.
+    public bool ThumbnailInFlight { get; set; }
+
+    // Decoded thumbnail kept on the item, so it survives view recycling and scrolling.
+    public System.Windows.Media.Imaging.BitmapSource? Thumbnail { get; set; }
 
     public string? Resolution
     {
