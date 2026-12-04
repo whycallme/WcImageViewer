@@ -98,13 +98,80 @@ public static class FileOperationService
         return new FileOpResult(succeeded, failures, results);
     }
 
-    public static FileOpResult Delete(IReadOnlyList<string> files, bool useRecycleBin)
+    public static FileOpResult Delete(IReadOnlyList<string> allFiles, bool useRecycleBin)
     {
-        ArgumentNullException.ThrowIfNull(files);
+        ArgumentNullException.ThrowIfNull(allFiles);
 
         var failures = new List<(string Path, string Error)>();
         var results = new List<string>();
         int succeeded = 0;
+        var files = allFiles;
+
+        // 네트워크 경로에는 Windows 휴지통이 없어 셸도 결국 영구 삭제를 한다. 그런데 셸 호출은 파일당 수백 ms~1초가 들어
+        // (SMB 에서 File.Delete 의 10~30배) 수백 개를 지우면 수 분이 걸린다. 같은 결과를 내는 직접 삭제로 바로 처리한다.
+        if (useRecycleBin)
+        {
+            var network = allFiles.Where(f => !string.IsNullOrWhiteSpace(f) && FileDeletionService.IsNetworkPath(f)).ToList();
+            if (network.Count > 0)
+            {
+                var gate = new object();
+                Parallel.ForEach(network, new ParallelOptions { MaxDegreeOfParallelism = 8 }, src =>
+                {
+                    try
+                    {
+                        var fullSrc = Path.GetFullPath(src);
+                        FileDeletionService.DeleteDirect(fullSrc); // 없는 파일이면 예외 없이 지나가므로 존재 여부는 따로 보지 않는다(왕복 절약).
+                        lock (gate)
+                        {
+                            results.Add(fullSrc);
+                            succeeded++;
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        lock (gate)
+                        {
+                            failures.Add((src, ex.Message));
+                        }
+                    }
+                });
+
+                var handled = new HashSet<string>(network, StringComparer.OrdinalIgnoreCase);
+                files = allFiles.Where(f => !handled.Contains(f)).ToList();
+                if (files.Count == 0)
+                {
+                    return new FileOpResult(succeeded, failures, results);
+                }
+            }
+        }
+
+        // 휴지통 삭제는 한 번의 셸 호출로 묶어 처리한다. 성공하면 끝, 실패하면 아래 파일별 경로로 원인을 가른다.
+        var batchAttempted = false;
+        if (useRecycleBin && files.Count > 1)
+        {
+            var batch = new List<string>(files.Count);
+            foreach (var src in files)
+            {
+                if (!string.IsNullOrWhiteSpace(src) && File.Exists(src))
+                {
+                    batch.Add(Path.GetFullPath(src));
+                }
+            }
+
+            if (batch.Count == files.Count)
+            {
+                try
+                {
+                    batchAttempted = true;
+                    FileDeletionService.RecycleMany(batch);
+                    return new FileOpResult(batch.Count, failures, batch);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // 일부가 이미 지워졌을 수 있다. 아래 파일별 루프에서 이미 없는 파일은 성공으로 센다.
+                }
+            }
+        }
 
         foreach (var src in files)
         {
@@ -118,6 +185,14 @@ public static class FileOperationService
                 var fullSrc = Path.GetFullPath(src);
                 if (!File.Exists(fullSrc))
                 {
+                    if (batchAttempted)
+                    {
+                        // 일괄 삭제가 중간에 실패했지만 이 파일은 이미 휴지통으로 갔다.
+                        results.Add(fullSrc);
+                        succeeded++;
+                        continue;
+                    }
+
                     throw new FileNotFoundException("파일을 찾을 수 없습니다.", fullSrc);
                 }
 

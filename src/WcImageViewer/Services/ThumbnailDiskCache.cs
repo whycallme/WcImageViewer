@@ -156,6 +156,19 @@ public sealed class ThumbnailDiskCache
     /// <summary>Removes least-recently-used rows until the store is under MaxStoredBytes.</summary>
     public void Trim()
     {
+        // 파일 크기가 상한 이하이면 데이터 합계도 상한 이하다. 전체 테이블을 훑는 쿼리를 락 안에서 돌리지 않도록 먼저 거른다.
+        try
+        {
+            if (new FileInfo(_dbPath).Length <= MaxStoredBytes)
+            {
+                return;
+            }
+        }
+        catch (IOException)
+        {
+            return;
+        }
+
         WithConnection(conn =>
         {
             long total;
@@ -212,6 +225,14 @@ public sealed class ThumbnailDiskCache
         Directory.CreateDirectory(Path.GetDirectoryName(_dbPath)!);
         var conn = new SqliteConnection($"Data Source={_dbPath}");
         conn.Open();
+        using (var pragma = conn.CreateCommand())
+        {
+            // 기본(롤백 저널 + FULL 동기화)은 썸네일 한 장을 쓸 때마다 fsync 를 해서, 하나뿐인 연결 락을 오래 잡는다.
+            // 이 DB 는 다시 만들 수 있는 캐시이므로 WAL + NORMAL 로 쓰기를 가볍게 하고 락 대기를 줄인다.
+            pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;";
+            pragma.ExecuteNonQuery();
+        }
+
         using (var cmd = conn.CreateCommand())
         {
             // Early builds used a table without width/height; it is only a cache, so rebuild it.

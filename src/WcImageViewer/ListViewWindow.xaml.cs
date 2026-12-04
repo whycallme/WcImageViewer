@@ -390,6 +390,12 @@ public partial class ListViewWindow : Window
         _folderCts = cts;
         var token = cts.Token;
 
+        // 다른 폴더로 가는 경우 이전 폴더의 썸네일 생성을 먼저 멈춘다. 같은 폴더 재로드(새로고침 등)는 계속 진행한다.
+        if (!string.Equals(_currentFolder, folder, StringComparison.OrdinalIgnoreCase))
+        {
+            ThumbnailBuilder.Shared.CancelCurrent();
+        }
+
         ListViewPrefs prefs;
         try
         {
@@ -733,7 +739,8 @@ public partial class ListViewWindow : Window
             bitmap = await Task.Run(() =>
             {
                 token.ThrowIfCancellationRequested();
-                using var stream = File.OpenRead(path);
+                // File.OpenRead 는 삭제를 막는 공유 모드(FileShare.Read)라, 미리보기 중인 파일을 지우면 "다른 프로세스가 사용 중" 이 된다.
+                using var stream = ImageLoader.OpenFile(path);
                 var result = ImageLoader.LoadThumbnail(stream, decodeWidth, token);
                 if (result is BitmapSource bs && !bs.IsFrozen)
                 {
@@ -999,7 +1006,7 @@ public partial class ListViewWindow : Window
             var resolution = "-";
             try
             {
-                using var stream = File.OpenRead(path);
+                using var stream = ImageLoader.OpenFile(path);
                 var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.None);
                 if (decoder.Frames.Count > 0)
                 {
@@ -1392,11 +1399,23 @@ public partial class ListViewWindow : Window
             }
         }
 
+        // 목록에서 먼저 지워 화면에 바로 반영하고, 실제 삭제는 그 뒤에 한다.
+        // 예전에는 삭제가 끝난 뒤 폴더를 통째로 다시 읽어서, 썸네일 생성 중에는 목록이 바뀌기까지 한참 걸렸다.
+        var folderAtDelete = _currentFolder;
+        RemoveEntriesFromList(new HashSet<string>(files, StringComparer.OrdinalIgnoreCase));
+        SelectAfterDelete(firstIndex);
+
+        // 지우려는 파일을 미리보기·썸네일이 열고 있으면 삭제가 "사용 중" 으로 실패한다.
+        // 미리보기를 취소하고 썸네일 작업자가 읽던 파일을 놓을 때까지 기다린 뒤 지운다.
+        // 이웃 파일 미리보기는 SelectAfterDelete 가 80ms 타이머로 예약해 두었으므로 그대로 두고, 이미 진행 중이던 미리보기만 취소한다.
+        _previewCts?.Cancel();
+
         progressText.Text = "삭제 중…";
         progressText.Visibility = Visibility.Visible;
         FileOpResult result;
         try
         {
+            await ThumbnailBuilder.Shared.CancelAndWaitAsync(TimeSpan.FromSeconds(10));
             result = await Task.Run(() => FileOperationService.Delete(files, useRecycleBin));
         }
         finally
@@ -1409,10 +1428,52 @@ public partial class ListViewWindow : Window
             var msg = $"실패 {result.Failures.Count}건\n" +
                       string.Join("\n", result.Failures.Take(3).Select(f => $"{Path.GetFileName(f.Path)}: {f.Error}"));
             MessageBox.Show(this, msg, "삭제", MessageBoxButton.OK, MessageBoxImage.Warning);
+
+            // 지우지 못한 파일은 목록에 되살려야 하므로 이 경우에만 폴더를 다시 읽는다.
+            if (string.Equals(folderAtDelete, _currentFolder, StringComparison.OrdinalIgnoreCase))
+            {
+                await LoadFolder(_currentFolder);
+                SelectAfterDelete(firstIndex);
+                return;
+            }
         }
 
-        await LoadFolder(_currentFolder);
+        // 삭제 중에 다른 폴더로 이동하지 않았다면 멈춰 둔 썸네일 생성을 이어간다.
+        if (!_closed && string.Equals(folderAtDelete, _currentFolder, StringComparison.OrdinalIgnoreCase))
+        {
+            RestartThumbnails();
+        }
+    }
 
+    /// <summary>삭제 대상을 디스크 재열거 없이 현재 목록에서 제거한다. 남은 항목은 기존 ThumbItem(썸네일 캐시 포함)을 그대로 쓴다.</summary>
+    private void RemoveEntriesFromList(HashSet<string> removed)
+    {
+        _currentEntries.RemoveAll(e => removed.Contains(e.Path));
+        foreach (var path in removed)
+        {
+            _thumbItemsByPath.Remove(path);
+        }
+
+        var items = _currentFolderItems.Concat(_currentEntries.Select(GetOrCreateThumbItem)).ToList();
+        thumbList.SetItems(items);
+        _itemCount = items.Count;
+
+        // 삭제하는 동안 남은 파일의 썸네일 읽기가 같은 공유의 대역폭을 다투지 않도록 멈춘다. 삭제 후 RestartThumbnails 로 이어간다.
+        ThumbnailBuilder.Shared.CancelCurrent();
+        FlushThumbnailChanges();
+        UpdateInfoPanel();
+        UpdateActionButtons();
+    }
+
+    /// <summary>현재 목록 기준으로 썸네일 생성을 이어서 시작한다(이미 만든 것은 유지된다).</summary>
+    private void RestartThumbnails()
+    {
+        var stamps = _currentEntries.Select(e => new ThumbnailFile(e.Path, e.Size, e.Modified.Ticks)).ToList();
+        ThumbnailBuilder.Shared.SetFolder(_currentFolder, stamps);
+    }
+
+    private void SelectAfterDelete(int firstIndex)
+    {
         if (_currentEntries.Count > 0)
         {
             var idx = firstIndex >= 0
