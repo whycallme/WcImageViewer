@@ -19,8 +19,6 @@ public sealed class SettingsService
         Settings = settings;
     }
 
-    public string FilePath => _filePath;
-
     public AppSettings Settings { get; }
 
     public static SettingsService LoadDefault()

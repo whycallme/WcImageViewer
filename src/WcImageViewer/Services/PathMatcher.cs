@@ -39,12 +39,6 @@ public static class PathMatcher
         return full.TrimEnd(Separators);
     }
 
-    public static bool AreEqual(string? a, string? b)
-    {
-        var na = Normalize(a);
-        return na.Length > 0 && string.Equals(na, Normalize(b), StringComparison.OrdinalIgnoreCase);
-    }
-
     /// <summary>paths 에서 target 과 (정규화 후, 대소문자 무시로) 같은 첫 항목의 인덱스. 없으면 -1.</summary>
     public static int IndexOf(IReadOnlyList<string> paths, string? target)
     {

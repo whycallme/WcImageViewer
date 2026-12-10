@@ -79,11 +79,6 @@ public static class FileAssociationService
         NotifyShell();
     }
 
-    public static void SetEnabled(bool enabled, string executablePath)
-    {
-        Apply(enabled ? SupportedExtensions : Array.Empty<string>(), executablePath);
-    }
-
     public static string GetExecutablePath()
     {
         var path = Environment.ProcessPath;

@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.5
+
+- 리스트뷰 파일 정보(툴팁·선택 합계)의 크기 표시를 뷰어와 같은 포맷터로 통일: 1GB 이상은 이제 GB 로 표시 (이전에는 큰 값도 MB)
+- 정리: 사용하지 않던 코드 삭제 (리스트뷰 `Rename_Click`·중복 `FormatSize`, `FileAssociationService.SetEnabled`, `PathMatcher.AreEqual`, `SettingsService.FilePath`, `UpdateService.FeedUrl`), git 에 잘못 추적되던 루트의 빌드 zip 제거
+
 ## v1.4.4
 
 - 썸네일 생성 중 다른 폴더로 이동할 때 오래 걸리던 문제 개선: 이동하는 순간 이전 폴더의 썸네일 생성을 먼저 멈춰, 느린 공유에서 새 폴더 목록 읽기가 썸네일 읽기와 대역폭을 다투지 않음 (SMB 3,242장 폴더 기준 15.4초 → 3.6초)

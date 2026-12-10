@@ -992,7 +992,7 @@ public partial class ListViewWindow : Window
                 {
                 }
             }
-            var text = $"{snapshot.Length}개 선택 · 합계 크기 {FormatSize(total)}";
+            var text = $"{snapshot.Length}개 선택 · 합계 크기 {FileSizeFormatter.Format(total)}";
             Dispatcher.InvokeAsync(() => infoText.Text = text);
         });
     }
@@ -1027,7 +1027,7 @@ public partial class ListViewWindow : Window
             string sizeStr;
             try
             {
-                sizeStr = FormatSize(new FileInfo(path).Length);
+                sizeStr = FileSizeFormatter.Format(new FileInfo(path).Length);
             }
             catch
             {
@@ -1045,21 +1045,6 @@ public partial class ListViewWindow : Window
 
             return $"{name}\n폴더: {folder}\n해상도: {resolution}\n형식: {ext}\n크기: {sizeStr}\n수정: {modified}";
         });
-    }
-
-    private static string FormatSize(long bytes)
-    {
-        if (bytes < 1024)
-        {
-            return $"{bytes} B";
-        }
-        var kb = bytes / 1024.0;
-        if (kb < 1024)
-        {
-            return $"{kb:0.#} KB";
-        }
-        var mb = kb / 1024.0;
-        return $"{mb:0.##} MB";
     }
 
     private static int SortKeyToIndex(ListSortKey key) => key switch
@@ -1757,11 +1742,6 @@ public partial class ListViewWindow : Window
             OpenInViewerPath = path;
             Close();
         }
-    }
-
-    private void Rename_Click(object sender, RoutedEventArgs e)
-    {
-        RenameSelected();
     }
 
     /// <summary>닫기 버튼 없는 자동 소멸 토스트 (MainWindow 의 NoticeBorder 와 동일 방식).</summary>

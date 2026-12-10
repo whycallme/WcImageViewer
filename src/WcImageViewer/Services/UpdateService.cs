@@ -48,8 +48,6 @@ public sealed class UpdateService
 
     public bool IsChecking { get; private set; }
 
-    public string FeedUrl => _feedUrl;
-
     public event EventHandler? StateChanged;
 
     public static string ResolveFeedUrl()
